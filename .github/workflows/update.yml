@@ -70,6 +70,11 @@ jobs:
           BINANCE_API_SECRET: ${{ secrets.BINANCE_API_SECRET }}
         run: python news.py --refresh || echo "::warning::新闻生成失败"
 
+      - name: 更新 BTC 四因子择时信号 (失败不阻塞)
+        env:
+          NO_PROXY: "1"
+        run: python btc_mf_signal.py --quiet || echo "::warning::BTC 四因子信号更新失败, 沿用上次快照"
+
       - name: 生成看板
         env:
           CLOUD_MODE: "1"
