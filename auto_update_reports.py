@@ -92,8 +92,69 @@ def _fmt_amount(v, cur):
     return f'{cur}{yi:,.1f}亿'
 
 
+def _ak_pick(sub, names):
+    for n in names:
+        r = sub[sub['ITEM_NAME'] == n]
+        if len(r):
+            v = r.iloc[0]['AMOUNT']
+            try:
+                if v is not None and str(v) != 'nan':
+                    return float(v)
+            except Exception:
+                pass
+    return None
+
+
+def _ak_rows(df, n):
+    """东财美股财报(长表) → [(日期, 营收, 净利)] 最近 n 期"""
+    dates = sorted([str(x) for x in df['REPORT_DATE'].unique()], reverse=True)[:n]
+    rows = []
+    for d in dates:
+        sub = df[df['REPORT_DATE'].astype(str) == d]
+        rev = _ak_pick(sub, ['主营收入', '营业收入'])
+        ni = _ak_pick(sub, ['归属于母公司股东净利润', '净利润'])
+        if rev is not None:
+            rows.append((d[:10], rev, ni))
+    return rows
+
+
+def fetch_ak(sym):
+    """yfinance 限流时的兜底数据源: akshare(东方财富) 美股财报, 零幻觉硬数据."""
+    import akshare as ak
+    out = {}
+    try:
+        q = ak.stock_financial_us_report_em(stock=sym, symbol='综合损益表', indicator='单季报')
+        rows = _ak_rows(q, 6)
+        out['last_quarter'] = rows[:1]
+        out['quarter_hist'] = rows
+    except Exception:
+        pass
+    try:
+        a = ak.stock_financial_us_report_em(stock=sym, symbol='综合损益表', indicator='年报')
+        out['annual'] = _ak_rows(a, 6)
+    except Exception:
+        pass
+    try:
+        b = ak.stock_financial_us_report_em(stock=sym, symbol='资产负债表', indicator='单季报')
+        d = sorted([str(x) for x in b['REPORT_DATE'].unique()], reverse=True)[0]
+        sub = b[b['REPORT_DATE'].astype(str) == d]
+        out['equity'] = _ak_pick(sub, ['股东权益合计', '归属于母公司股东权益'])
+        out['assets'] = _ak_pick(sub, ['总资产'])
+        out['cash'] = _ak_pick(sub, ['现金及现金等价物'])
+        out['debt'] = sum(x for x in (
+            _ak_pick(sub, ['短期债务']),
+            _ak_pick(sub, ['长期负债(本期部分)']),
+            _ak_pick(sub, ['长期负债']),
+        ) if x)
+        out['bs_date'] = d[:10]
+    except Exception:
+        pass
+    return out
+
+
 def fetch_all(sym):
-    """双源融合: 腾讯行情(稳, 价格/PE/市值/52周) 优先, yfinance 补充(PB/股息率/季度/年报财报, 可能限流)。"""
+    """双源融合: 腾讯行情(稳, 价格/PE/市值/52周) 优先, yfinance 补充(PB/股息率/季度/年报财报, 可能限流),
+    yfinance 限流/失败时用 akshare(东财) 兜底财报数据。"""
     data = fetch_gtimg(sym)
     data['cur'] = currency_of(sym)
     yf_data = {}
@@ -106,11 +167,26 @@ def fetch_all(sym):
             data[k] = yf_data[k]
     if yf_data.get('mcap') and not data.get('mcap_yi'):
         data['mcap_yi'] = yf_data['mcap'] / 1e8
+    if not data.get('last_quarter') or not data.get('annual'):
+        try:
+            ak_data = fetch_ak(sym)
+            for k in ('last_quarter', 'annual', 'quarter_hist', 'equity', 'assets', 'cash', 'debt', 'bs_date'):
+                if ak_data.get(k) and not data.get(k):
+                    data[k] = ak_data[k]
+        except Exception:
+            pass
+    if not data.get('pb') and data.get('mcap_yi') and data.get('equity'):
+        try:
+            data['pb'] = round(data['mcap_yi'] * 1e8 / data['equity'], 2)
+        except Exception:
+            pass
     return data
 
 
 def fetch_yf(sym):
     """yfinance 抓取: 头部行情 + 最近一季 + 年度历史。返回 dict (失败字段=None)。"""
+    if os.getenv('NO_YF'):
+        return {}
     import yfinance as yf
     out = {}
     try:
@@ -196,7 +272,7 @@ def new_quarter_block(d, cur):
     dt, rev, ni = qs[0]
     if not rev:
         return ''
-    lines = [f'### 最新季报速览（代码抓取 {dt}，yfinance口径）', '',
+    lines = [f'### 最新季报速览（程序抓取 {dt}，公司财报口径）', '',
              '| 指标 | 数值 |', '|------|------|',
              f'| 营业收入 | {_fmt_amount(float(rev), cur)} |']
     if ni:
@@ -206,6 +282,11 @@ def new_quarter_block(d, cur):
 
 
 SYSTEM_PROMPT = """你是专业股票分析师。任务：一份已有的六步分析报告因公司发布新财报需要增量更新。
+必须遵循 tools(不能删)/股票分析六步提示词.md 的最新六步分析法框架:
+  第一步 数据收集(真实数据、注明口径与截至日期); 第二步 财报质量(利润质量三步验证、货币资金vs有息负债、现金流肖像、利润变动归因链、利润与现金流背离归因、股本稀释检查);
+  第三步 护城河(五种护城河、PE<27/稳定增长/高股利、侵蚀信号); 第四步 行业周期(阶段/库存周期/周期股用PB而非PE);
+  第五步 估值(DCF三情景+利润×倍数情景矩阵交叉验证+格雷厄姆安全边际+风险收益比);
+  第六步 综合结论(六维雷达+剔除估值轴经营均分、D-I-V、增长率陷阱、证伪清单、一句话结论)。
 铁律:
 1. 只允许使用【新数据包】和你眼前的【原报告】中出现的数字, 严禁编造任何数据包之外的数值; 需要外部数据处写"不确定"。
 2. 你的工作是"解读与判断"(评级/逻辑/评分/结论), 不是收集数据——硬数据已由程序写入, 不要复述改写头部与表格。
@@ -216,8 +297,11 @@ SYSTEM_PROMPT = """你是专业股票分析师。任务：一份已有的六步�
    latest_quarter_comment: 新财报解读段落(250-450字, 基于数据包的营收/净利与原报告的历史语境做归因和评价)
    radar: 数组6项, 按顺序[商业模式,护城河,盈利能力,现金流与资产安全,估值安全边际,成长性], 每项{score:0-5半刻度, fact:支持事实(引用具体数字), counter:反证/不确定性, conf:高/中/低}
    radar_avg: 六项均分(1位小数)
+   matrix_note: 利润×倍数情景矩阵更新结论(100-200字, 正常化利润×PE三档, 说明现价落在哪个情景、有无安全垫)
+   falsify: 数组3-6条证伪清单(每条含指标+阈值/方向, 说明"如果我错了, 下一份财报最先出现的事实")
    tldr: 一句话结论(2-4句, 含评级与关键价位)
-4. 原报告的分析逻辑仍是基底: 新财报若不改变原结论就微调表述, 若明显改变(超预期/暴雷)才调整评级。"""
+4. 原报告的分析逻辑仍是基底: 新财报若不改变原结论就微调表述, 若明显改变(超预期/暴雷)才调整评级。
+5. 口径纪律: 单季不得与全年直接比较; 多币种/合并板块口径不可拆成单项; 不确定处写"不确定"。"""
 
 
 def build_user_prompt(sym, name, orig_text, data_json, cur):
@@ -248,23 +332,46 @@ def merge_json(text, j, hl, data):
         lines[start:end] = [hl] + keep
         chg.append('头部块:刷新')
     new = '\n'.join(lines)
-    # 2) 结论先行段落替换 (两种格式: ## 结论先行 节 / > **先给结论** blockquote)
+    # 2) 结论先行段落替换 (兼容多种首部格式: > **核心判断** / ## 先给结论 / ## 一句话结论 / **综合评级**)
     if j.get('conclusion_head'):
-        m = re.search(r'(##[^\n]*(?:结论先行|核心结论)[^\n]*\n)(.*?)(?=\n## |\n---)', new, re.S)
-        if m:
-            body = re.sub(r'\*\*综合评级[：:].*?(?=\n\n|\Z)', '', m.group(2), flags=re.S)
-            body = re.sub(r'\*\*核心逻辑[：:].*?(?=\n\n|\Z)', '', body, flags=re.S)
-            newseg = (f'**综合评级：{j["rating"]}（{j.get("rating_detail","")}）**\n\n'
-                      f'{j["conclusion_head"]}')
-            new = new[:m.start()] + m.group(1) + '\n' + newseg + '\n' + new[m.end():]
-            chg.append('结论先行:重写')
+        rating_line = f'**综合评级：{j["rating"]}（{j.get("rating_detail","")}）**'
+        body_raw = j['conclusion_head'].strip()
+        body = body_raw.replace('\n', '\n> ')
+        lines = new.splitlines()
+        h1 = next((i for i, ln in enumerate(lines) if ln.startswith('# ')), 0)
+        first_step = next((i for i, ln in enumerate(lines) if re.match(r'^##[^\n]*第一步', ln)), len(lines))
+        kw = re.compile(r'^(>\s*)?\*\*(核心判断|先给结论|结论先行|核心结论|综合评级)')
+        idx = None
+        for i in range(h1 + 1, min(first_step, h1 + 40)):
+            if '原文口径' in lines[i]:
+                continue
+            if kw.match(lines[i]):
+                idx = i
+                break
+        if idx is not None:
+            end = idx + 1
+            while end < len(lines) and (lines[end].startswith('>') or lines[end].strip() == ''):
+                if lines[end].strip() == '' and not (end + 1 < len(lines) and lines[end + 1].startswith('>')):
+                    break
+                end += 1
+            lines[idx:end] = [f'> **结论先行（{j["rating"]}）：** {body}']
+            new = '\n'.join(lines)
+            chg.append('结论先行:重写(blockquote)')
         else:
-            mq = re.search(r'^((?:>\s*)?\*\*(?:先给结论|结论先行|核心结论)[^\n]*)$', new, re.M)
-            if mq:
-                qtext = j['conclusion_head'].replace('\n', '\n> ')
-                new = (new[:mq.start()] + f'> **结论先行（{j["rating"]}）：** {qtext}'
-                       + '\n' + new[mq.end():])
-                chg.append('结论blockquote:重写')
+            head = new[:sum(len(x) + 1 for x in lines[:first_step])]
+            m = re.search(r'(##[^\n]*(?:先给结论|一句话结论|结论先行|核心结论|核心判断)[^\n]*\n)(.*?)(?=\n---|\n## |\Z)', head, re.S)
+            if m:
+                new = new[:m.start()] + m.group(1) + f'\n{rating_line}\n\n{body_raw}\n' + new[m.end():]
+                chg.append('结论先行:重写(section)')
+            else:
+                ls = new.splitlines()
+                i0 = next((i for i, ln in enumerate(ls) if ln.startswith('**分析日期')), 0)
+                e0 = i0
+                while e0 < len(ls) and ls[e0].startswith('**'):
+                    e0 += 1
+                ls[e0:e0] = ['', f'> **结论先行（{j["rating"]}）：** {body}']
+                new = '\n'.join(ls)
+                chg.append('结论先行:新增')
     # 3) 最新季报块插入第一步开头
     qb = new_quarter_block(data, data.get('cur') or '$')
     if qb and '最新季报速览' not in new:
@@ -291,6 +398,26 @@ def merge_json(text, j, hl, data):
         if m:
             new = new[:m.start()] + table + '\n' + new[m.end():]
             chg.append('雷达表:重写')
+    # 4b) 利润×倍数情景矩阵: 追加最新结论
+    if j.get('matrix_note'):
+        note = str(j['matrix_note']).strip()
+        m = re.search(r'(###[^\n]*利润[^\n]*倍数[^\n]*\n)(.*?)(?=\n###|\n## |\Z)', new, re.S)
+        if m:
+            new = new[:m.end()] + f'\n\n**更新结论：** {note}\n' + new[m.end():]
+            chg.append('利润×倍数矩阵:更新结论')
+        else:
+            new = new.rstrip() + f'\n\n**利润×倍数矩阵更新结论：** {note}\n'
+            chg.append('利润×倍数矩阵:新增')
+    # 4c) 证伪清单: 整节替换
+    if isinstance(j.get('falsify'), list) and j['falsify']:
+        items = '\n'.join(f'{i + 1}. {str(x).strip()}' for i, x in enumerate(j['falsify']))
+        m = re.search(r'(###[^\n]*证伪清单[^\n]*\n)(.*?)(?=\n###|\n## |\Z)', new, re.S)
+        if m:
+            new = new[:m.start()] + m.group(1) + '\n' + items + '\n' + new[m.end():]
+            chg.append('证伪清单:重写')
+        else:
+            new = new.rstrip() + f'\n\n### 证伪清单（下次复核逐条对照）\n\n{items}\n'
+            chg.append('证伪清单:新增')
     # 5) TLDR 替换
     if j.get('tldr'):
         t = j['tldr'].strip()
@@ -334,23 +461,29 @@ def process_one(sym, name, orig_file, dry=False):
                             for dt, r, n in (data.get('last_quarter') or [])]
     pack['annual_recent'] = [(dt, _fmt_amount(r, cur), _fmt_amount(n, cur))
                              for dt, r, n in (data.get('annual') or [])[:3]]
-    from llm_client import call_deepseek
+    from llm_client import call_deepseek, call_qwen, call_kimi
     import time as _time
 
     def ask_llm(sys_extra=''):
-        for attempt in range(3):
-            content, jobj = call_deepseek(build_user_prompt(sym, name, orig, json.dumps(pack, ensure_ascii=False, indent=1), cur),
-                                          system_prompt=SYSTEM_PROMPT + sys_extra, temperature=0.3, max_tokens=4096,
-                                          extract_json=True, max_retries=2)
-            if jobj:
-                return jobj
-            if isinstance(content, str) and content.strip():
-                try:
-                    return json.loads(content)
-                except Exception:
-                    pass
-            print(f'  [LLM] 第{attempt + 1}次失败: {str(content)[:100]}')
-            _time.sleep(8)
+        prompt = build_user_prompt(sym, name, orig, json.dumps(pack, ensure_ascii=False, indent=1), cur)
+        # 主用 DeepSeek, 余额不足/失败时自动切换千问/Kimi (双模型兜底)
+        for attempt in range(2):
+            for _pname, _fn in (('DeepSeek', call_deepseek), ('千问', call_qwen), ('Kimi', call_kimi)):
+                res = _fn(prompt, system_prompt=SYSTEM_PROMPT + sys_extra, temperature=0.3,
+                          max_tokens=8192, extract_json=True, max_retries=1)
+                if res is None:
+                    continue
+                content, jobj = res
+                if jobj:
+                    print(f'  [LLM] {_pname} 成功')
+                    return jobj
+                if isinstance(content, str) and content.strip():
+                    try:
+                        return json.loads(content)
+                    except Exception:
+                        pass
+                print(f'  [LLM] {_pname} 第{attempt + 1}次失败: {str(content)[:100]}')
+            _time.sleep(5)
         return None
 
     j = ask_llm()
