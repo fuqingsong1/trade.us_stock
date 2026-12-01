@@ -1108,6 +1108,7 @@ for s in stocks:
     pos_info = okx_positions.get(sym)
     results.append({
         "sym": sym, "name": name, "industry": industry, "note": note,
+        "risk": s.get("risk", ""),
         "ccy": ccy,
         "is_hk": s.get("is_hk", False), "market": s.get("market", "美股"),
         "rating": s.get("rating", "") or _derive_rating(note),
@@ -1211,6 +1212,7 @@ for idx_info in INDEX_MONITORS:
 
     index_results.append({
         "sym": sym, "name": idx_info["name"], "industry": idx_info["industry"],
+        "risk": "",
         "px": px, "alow": actual_low, "ahigh": actual_high,
         "ccy": "$",
         "is_hk": False, "market": "美股", "rating": "",
@@ -1590,9 +1592,124 @@ def _bin_leg_html():
 </div>'''
     return out
 
+
+def _btc_mf_html():
+    """BTC 四因子择时卡片（读 binance/btc_mf_signal.json，由 btc_mf_signal.py 生成）."""
+    fp = SCRIPT_DIR / "binance" / "btc_mf_signal.json"
+    if not fp.exists():
+        # 云端 deploy 目录没有 binance/ 子目录, 回退到根目录同名文件
+        fp = SCRIPT_DIR / "btc_mf_signal.json"
+    if not fp.exists():
+        return ('<div class="stock-section"><div class="stock-header"><div class="stock-info">'
+                '<span class="stock-sym">₿</span><span class="stock-name">BTC 四因子择时</span>'
+                '</div><div class="stock-agg" style="color:#8b949e;font-size:12px">信号未生成</div></div>'
+                '<div style="padding:10px 20px;font-size:12px;color:#8b949e">'
+                '在 okx/binance 下运行 <code>python btc_mf_signal.py</code> 生成信号</div></div>')
+    try:
+        d = json.loads(fp.read_text(encoding="utf-8"))
+    except Exception as e:
+        return f'<div class="no-data">BTC 四因子信号读取失败: {e}</div>'
+
+    _meta = d.get("meta") or {}
+    score = d.get("score")
+    is_long = d.get("target", 0) == 1
+    sig_color = "#3fb950" if is_long else "#f85149"
+    sig_bg = "rgba(63,185,80,0.15)" if is_long else "rgba(248,81,73,0.15)"
+    sig_txt = "满仓" if is_long else "空仓"
+
+    # 新鲜度提示: 超过 48 小时未更新标红
+    stale = ""
+    try:
+        _ud = datetime.strptime(d.get("updated", ""), "%Y-%m-%d %H:%M:%S")
+        _hrs = (datetime.now() - _ud).total_seconds() / 3600
+        if _hrs > 48:
+            stale = f'<span style="color:#f85149">（数据 {_hrs:.0f} 小时未更新）</span>'
+    except Exception:
+        pass
+
+    # 四因子横向条: 中心 0, 左负右正
+    _rows = ""
+    for f in d.get("factors", []):
+        z = f.get("z")
+        if z is None:
+            continue
+        pct = max(-1.0, min(1.0, z / 3.0)) * 50.0
+        if pct >= 0:
+            _bar = f"left:50%;width:{pct:.1f}%;background:#3fb950;"
+        else:
+            _bar = f"left:{50 + pct:.1f}%;width:{-pct:.1f}%;background:#f85149;"
+        _zc = "#3fb950" if z > 0 else "#f85149" if z < 0 else "#8b949e"
+        _rows += (
+            f'<div style="display:flex;align-items:center;gap:10px;margin:5px 0">'
+            f'<span style="width:138px;font-size:12px;color:#8b949e">{f["name"]}</span>'
+            f'<div style="flex:1;height:7px;background:#21262d;border-radius:4px;position:relative">'
+            f'<div style="position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:#484f58"></div>'
+            f'<div style="position:absolute;top:0;bottom:0;{_bar}border-radius:4px"></div></div>'
+            f'<span style="width:44px;text-align:right;font-size:12px;font-weight:600;color:{_zc}">{z:+.2f}</span>'
+            f'</div>')
+
+    # 近一年净值 sparkline（纯 SVG, 不依赖 matplotlib）
+    _svg = ""
+    _spark = d.get("spark") or []
+    if len(_spark) > 5:
+        W, H = 300, 66
+        _sv = [p["s"] for p in _spark]
+        _bv = [p["b"] for p in _spark]
+        _lo, _hi = min(min(_sv), min(_bv)), max(max(_sv), max(_bv))
+        _rng = (_hi - _lo) or 1
+
+        def _pts(vals):
+            n = len(vals)
+            return " ".join(
+                f"{i / (n - 1) * W:.1f},{H - (v - _lo) / _rng * (H - 4) - 2:.1f}"
+                for i, v in enumerate(vals))
+
+        _svg = (
+            f'<svg width="{W}" height="{H}" style="display:block">'
+            f'<polyline fill="none" stroke="#8b949e" stroke-width="1.2" points="{_pts(_bv)}"/>'
+            f'<polyline fill="none" stroke="#f85149" stroke-width="1.8" points="{_pts(_sv)}"/>'
+            f'</svg>'
+            f'<div style="font-size:11px;color:#8b949e;margin-top:2px">'
+            f'近一年 策略 <span style="color:#f85149;font-weight:600">{_sv[-1]:.0f}</span>'
+            f' vs 买入持有 <span style="color:#8b949e">{_bv[-1]:.0f}</span>（起点=100）</div>')
+
+    _s = d.get("stats") or {}
+    _sb = d.get("stats_bh") or {}
+    _sw = ""
+    if d.get("last_switch_date"):
+        _sw = (f'上次切换 {d["last_switch_date"]} → '
+               f'{"满仓" if d.get("last_switch_to") else "空仓"}'
+               f'（已 {d.get("days_in_state", 0)} 天）')
+
+    return f'''<div class="stock-section">
+  <div class="stock-header"><div class="stock-info">
+    <span class="stock-sym">₿</span><span class="stock-name">BTC 四因子择时</span>
+    <span class="macro-tag">独立信号 · 阈值+{_meta.get("th", 0.3):.2f} · 平滑{_meta.get("smooth", 3)} · 最短{_meta.get("min_hold", 10)}天</span>
+    <span class="pos-tag" style="background:{sig_bg};color:{sig_color};font-weight:600">当前：{sig_txt}</span>
+  </div>
+  <div class="stock-agg">综合分 <strong style="color:{sig_color};font-size:16px">{score:+.2f}</strong></div>
+  </div>
+  <div style="padding:14px 20px;display:flex;gap:28px;flex-wrap:wrap;align-items:flex-start">
+    <div style="flex:1;min-width:300px">{_rows}
+      <div style="margin-top:8px;font-size:12px;color:#8b949e">
+        收盘 ${d.get("close", 0):,.0f} · {_sw} {stale}
+      </div>
+    </div>
+    <div style="min-width:300px">{_svg}</div>
+  </div>
+  <div style="margin:0 20px 14px;font-size:12px;color:#8b949e;border-top:1px solid #30363d;padding-top:10px">
+    <span style="color:#d2991d">仅信号参考 · 未接入自动下单</span>
+    &nbsp;|&nbsp; 回测（{_meta.get("bars", 0)} 根日线）：
+    策略 年化 <b>{_s.get("cagr", "-")}%</b> / 夏普 <b>{_s.get("sharpe", "-")}</b> / 回撤 <b>{_s.get("mdd", "-")}%</b> / 在场 {d.get("expo", "-")}%
+    &nbsp;|&nbsp; 买入持有 年化 {_sb.get("cagr", "-")}% / 夏普 {_sb.get("sharpe", "-")} / 回撤 {_sb.get("mdd", "-")}%
+  </div>
+</div>'''
+
+
 binance_tab_html = ""
 try:
     _legs_html = _bin_leg_html()
+    _btc_mf_card = _btc_mf_html()
     # 币安美股腿持仓(排除黄金/BTC 后按 symbol 归并)
     _stock_pos = {}
     for _p in _bin_pos:
@@ -1645,6 +1762,7 @@ try:
 </div>
 <div class="stock-section"><div class="stock-header"><div class="stock-info"><span class="stock-sym">🥇</span><span class="stock-name">黄金/BTC 布林带腿</span><span class="macro-tag">双向 · 新闻调区间</span></div></div></div>
 {_legs_html}
+{_btc_mf_card}
 <div class="pos-header-bar" style="margin-top:12px"><div style="font-size:14px;font-weight:500">币安美股腿持仓（区间马丁，保守化）</div></div>
 {_pos_html}
 '''
@@ -3151,6 +3269,7 @@ function usRow(d){
   const pfr = d.round_price ? (v => v.toFixed(0)) : pxf;
   const newsTag = d.news_shift_pct ? `<span style="font-size:10px;color:${d.news_shift_pct < 0 ? '#A32D2D' : '#3B6D11'};margin-left:2px">📰${(d.news_shift_pct*100).toFixed(0)}%</span>` : '';
   const ratingTag = d.rating ? `<span style="font-size:10px;background:#8b5cf6;color:#fff;padding:1px 5px;border-radius:3px">${d.rating}</span>` : '-';
+  const riskTag = d.risk ? `<span style="font-size:9px;background:#A32D2D;color:#fff;padding:1px 4px;border-radius:3px;margin-left:3px" title="杠杆/财务风险标记">⚠${d.risk}</span>` : '';
   const m2Style = (d.m2 !== null && d.m2 !== undefined && d.m2 !== '') ? (d.m2 < 0 ? 'color:#3fb950;font-weight:700' : 'color:#e6e8ef;font-weight:500') : 'color:#aaa';
   const m2Text = (d.m2 !== null && d.m2 !== undefined && d.m2 !== '') ? `${d.m2}%` : '-';
   const peText = (d.pe !== null && d.pe !== undefined && d.pe !== '') ? d.pe : '-';
@@ -3158,7 +3277,7 @@ function usRow(d){
   <tr class="${posClass.trim()}">
     ${logoCell(d.sym)}
     ${d.has_analysis ? `<td class="sym"><a href="analysis/${d.sym}.html" style="color:inherit;text-decoration:none;border-bottom:1px dashed #999">${d.sym}</a></td>` : `<td class="sym">${d.sym}</td>`}
-    <td class="name" style="font-weight:500">${d.name}</td>
+    <td class="name" style="font-weight:500">${d.name}${riskTag}</td>
     <td class="name" style="font-weight:500">${d.industry}</td>
     <td class="num" style="font-weight:500">${d.ccy}${pfr(d.px)}</td>
     <td class="num" style="font-size:12px">${ratingTag}</td>
@@ -3209,6 +3328,7 @@ function hkRow(d){
   const rdMark = d.report_imminent ? ' <span style="color:#A32D2D;font-size:10px">⚠️新财报·临近</span>' : '';
   const pfr = d.round_price ? (v => v.toFixed(0)) : pxf;
   const ratingTag = d.rating ? `<span style="font-size:10px;background:#8b5cf6;color:#fff;padding:1px 5px;border-radius:3px;margin-left:4px">${d.rating}</span>` : '';
+  const riskTag = d.risk ? `<span style="font-size:9px;background:#A32D2D;color:#fff;padding:1px 4px;border-radius:3px;margin-left:3px" title="杠杆/财务风险标记">⚠${d.risk}</span>` : '';
   const m2Style = (d.m2 !== null && d.m2 !== undefined && d.m2 !== '') ? (d.m2 < 0 ? 'color:#3fb950;font-weight:700' : 'color:#e6e8ef;font-weight:500') : 'color:#aaa';
   const m2Text = (d.m2 !== null && d.m2 !== undefined && d.m2 !== '') ? `${d.m2}%` : '-';
   const peText = (d.pe !== null && d.pe !== undefined && d.pe !== '') ? d.pe : '-';
@@ -3216,7 +3336,7 @@ function hkRow(d){
   <tr>
     ${logoCell(d.sym)}
     ${d.has_analysis ? `<td class="sym"><a href="analysis/${d.sym}.html" style="color:inherit;text-decoration:none;border-bottom:1px dashed #999">${d.sym}</a></td>` : `<td class="sym">${d.sym}</td>`}
-    <td class="name" style="font-weight:500">${d.name}</td>
+    <td class="name" style="font-weight:500">${d.name}${riskTag}</td>
     <td class="name" style="font-weight:500">${d.industry}</td>
     <td class="num" style="font-weight:500">${d.ccy}${pfr(d.px)}</td>
     <td class="num" style="font-size:12px">${ratingTag || '-'}</td>
